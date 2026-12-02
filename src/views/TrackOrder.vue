@@ -1,7 +1,9 @@
-
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
+import { supabase } from '@/services/supabase' // Change to your actual client path
+import ApiService from '@/services/api'
+import axios from 'axios'
 
 type TrackingStatus =
   | 'pending_payment'
@@ -50,77 +52,37 @@ interface TrackingResponse {
 
 const route = useRoute()
 
-const SUPABASE_URL =
-  'https://gqomllacgzkdecqsdhwh.supabase.co'
+// --------------------------------------------------
+// STATE
+// --------------------------------------------------
 
 const loading = ref(true)
+const refreshing = ref(false)
 const error = ref('')
 const order = ref<TrackingResponse | null>(null)
 
+let requestSequence = 0
+
+// --------------------------------------------------
+// ROUTE
+// --------------------------------------------------
+
 const token = computed(() => String(route.params.token || ''))
 
-const terminalStatuses = ['cancelled', 'refunded']
+// --------------------------------------------------
+// STATUS CONFIGURATION
+// --------------------------------------------------
 
-const statusSteps = [
-  {
-    key: 'placed',
-    label: 'Order placed',
-    description: 'Your order has been received.'
-  },
-  {
-    key: 'paid',
-    label: 'Payment confirmed',
-    description: 'Your payment has been successfully confirmed.'
-  },
-  {
-    key: 'processing',
-    label: 'Preparing your order',
-    description: 'Our team is carefully preparing your items.'
-  },
-  {
-    key: 'ready_to_ship',
-    label: 'Ready for dispatch',
-    description: 'Your order is packed and ready to leave us.'
-  },
-  {
-    key: 'shipped',
-    label: 'On its way',
-    description: 'Your order has been handed over for delivery.'
-  },
-  {
-    key: 'delivered',
-    label: 'Delivered',
-    description: 'Your order has reached its destination.'
-  }
-]
+const terminalStatuses: TrackingStatus[] = ['cancelled', 'refunded']
 
-const statusOrder = [
-  'pending_payment',
-  'paid',
-  'processing',
-  'ready_to_ship',
-  'shipped',
-  'delivered'
-]
-
-const statusIndex = computed(() => {
-  if (!order.value) return -1
-
-  if (order.value.status === 'pending_payment') return 0
-
-  return statusOrder.indexOf(order.value.status)
-})
-
-const isTerminal = computed(() =>
-  terminalStatuses.includes(order.value?.status || '')
-)
+const isTerminal = computed(() => terminalStatuses.includes(order.value?.status as TrackingStatus))
 
 const isDelivered = computed(() => order.value?.status === 'delivered')
 
 const heroMessage = computed(() => {
   if (!order.value) return ''
 
-  const messages: Record<string, string> = {
+  const messages: Record<TrackingStatus, string> = {
     pending_payment: 'Your order is awaiting payment.',
     paid: 'Your payment is confirmed. Thank you!',
     processing: 'We are getting your order ready.',
@@ -134,13 +96,9 @@ const heroMessage = computed(() => {
   return messages[order.value.status] || 'Your order has been updated.'
 })
 
-const formattedEta = computed(() =>
-  formatDate(order.value?.estimated_delivery_date)
-)
-
-const formattedPlacedDate = computed(() =>
-  formatDate(order.value?.placed_at)
-)
+// --------------------------------------------------
+// DATE FORMATTING
+// --------------------------------------------------
 
 function formatDate(value?: string | null) {
   if (!value) return '—'
@@ -172,13 +130,13 @@ function formatDateTime(value?: string | null) {
   }).format(date)
 }
 
-function money(value: number) {
-  return new Intl.NumberFormat('en-NG', {
-    style: 'currency',
-    currency: order.value?.currency || 'NGN',
-    maximumFractionDigits: 0
-  }).format(value)
-}
+const formattedEta = computed(() => formatDate(order.value?.estimated_delivery_date))
+
+const formattedPlacedDate = computed(() => formatDate(order.value?.placed_at))
+
+// --------------------------------------------------
+// SHIPPING
+// --------------------------------------------------
 
 function safeExternalUrl(value: string | null) {
   if (!value) return null
@@ -186,17 +144,17 @@ function safeExternalUrl(value: string | null) {
   try {
     const url = new URL(value)
 
-    return ['https:', 'http:'].includes(url.protocol)
-      ? url.toString()
-      : null
+    return ['https:', 'http:'].includes(url.protocol) ? url.toString() : null
   } catch {
     return null
   }
 }
 
-const courierUrl = computed(() =>
-  safeExternalUrl(order.value?.shipping?.tracking_url || null)
-)
+const courierUrl = computed(() => safeExternalUrl(order.value?.shipping?.tracking_url || null))
+
+// --------------------------------------------------
+// TIMELINE
+// --------------------------------------------------
 
 function timelineIcon(status: string) {
   const icons: Record<string, string> = {
@@ -214,99 +172,203 @@ function timelineIcon(status: string) {
   return icons[status] || 'check'
 }
 
-function stepState(key: string) {
-  if (!order.value) return 'upcoming'
+// --------------------------------------------------
+// LOAD ORDER
+// --------------------------------------------------
 
-  if (order.value.status === 'cancelled') {
-    return key === 'placed' || key === 'paid' ? 'completed' : 'upcoming'
-  }
+async function loadOrder(isRefresh = false) {
+  const currentRequest = ++requestSequence
+  const requestId = `TRACK-${Date.now()}`
 
-  if (order.value.status === 'refunded') {
-    return key === 'placed' || key === 'paid' ? 'completed' : 'upcoming'
-  }
+  const log = (...args: unknown[]) => console.log(`[${requestId}]`, ...args)
 
-  if (key === 'placed') return 'completed'
+  const logError = (...args: unknown[]) => console.error(`[${requestId}]`, ...args)
 
-  const index = statusOrder.indexOf(key)
-  if (index === -1) return 'upcoming'
+  // ----------------------------------------
+  // VALIDATE TOKEN
+  // ----------------------------------------
 
-  if (statusIndex.value > index) return 'completed'
-  if (statusIndex.value === index) return 'current'
-
-  return 'upcoming'
-}
-
-async function loadOrder() {
   if (!token.value) {
+    order.value = null
     error.value = 'This tracking link is invalid.'
     loading.value = false
+    refreshing.value = false
+
+    logError('Missing tracking token.')
     return
   }
 
-  loading.value = true
+  loading.value = !isRefresh
+  refreshing.value = isRefresh
   error.value = ''
-  order.value = null
+
+  const controller = new AbortController()
+
+  const timeout = window.setTimeout(() => {
+    logError('Request timed out after 20 seconds.')
+    controller.abort()
+  }, 20000)
+
+  // ----------------------------------------
+  // REQUEST DETAILS
+  // ----------------------------------------
+
+  const endpoint = `https://gqomllacgzkdecqsdhwh.supabase.co/functions/v1/public-order-tracking?token=${encodeURIComponent(token.value)}`
+
+  const startedAt = performance.now()
+
+  log('========================================')
+  log('STARTING ORDER TRACKING REQUEST')
+  log('========================================')
+  log('Request type:', isRefresh ? 'Refresh' : 'Initial load')
+  log('Endpoint:', endpoint.split('?')[0])
+  log('Token available:', !!token.value)
+  log('Token length:', token.value.length)
+  log('Request sequence:', currentRequest)
 
   try {
-    const response = await fetch(
-      `${SUPABASE_URL}/functions/v1/public-order-tracking?token=${encodeURIComponent(token.value)}`,
-      {
-        method: 'GET',
-        headers: {
-          Accept: 'application/json'
-        },
-        cache: 'no-store'
+    // ----------------------------------------
+    // AXIOS REQUEST
+    // ----------------------------------------
+
+    const result = await ApiService.get<TrackingResponse | { data: TrackingResponse }>(endpoint, {
+      signal: controller.signal,
+      timeout: 20000,
+      headers: {
+        Accept: 'application/json'
       }
-    )
+    })
 
-    const body = await response.json()
+    const duration = Math.round(performance.now() - startedAt)
 
-    if (!response.ok) {
-      throw new Error(
-        body?.message ||
-        body?.error ||
-        body?.data?.message ||
-        'We could not find this order.'
-      )
+    log('REQUEST SUCCESSFUL')
+    log('Response time:', `${duration}ms`)
+    log('Raw response:', result)
+
+    // ----------------------------------------
+    // IGNORE STALE REQUESTS
+    // ----------------------------------------
+
+    if (currentRequest !== requestSequence) {
+      log('Ignoring stale response.')
+      return
     }
 
-    const result = body?.data ?? body
+    // ----------------------------------------
+    // EXTRACT RESPONSE
+    // ----------------------------------------
 
-    if (!result?.order_number) {
-      throw new Error('The tracking response was incomplete.')
+    const trackingData = 'data' in result && result.data ? result.data : result
+
+    log('Extracted tracking data:', trackingData)
+
+    if (!trackingData?.order_number) {
+      logError('Missing order_number in response.')
+      logError('Available response keys:', Object.keys(trackingData || {}))
+
+      throw new Error('Incomplete tracking response.')
     }
 
-    order.value = result as TrackingResponse
+    // ----------------------------------------
+    // NORMALIZE ORDER DATA
+    // ----------------------------------------
+
+    order.value = {
+      ...trackingData,
+
+      shipping: {
+        provider: trackingData.shipping?.provider ?? null,
+        tracking_number: trackingData.shipping?.tracking_number ?? null,
+        tracking_url: trackingData.shipping?.tracking_url ?? null
+      },
+
+      items: Array.isArray(trackingData.items) ? trackingData.items : [],
+
+      timeline: Array.isArray(trackingData.timeline) ? trackingData.timeline : []
+    }
+
+    log('ORDER SUCCESSFULLY LOADED')
+    log('Order number:', order.value.order_number)
+    log('Order status:', order.value.status)
+    log('Payment status:', order.value.payment_status)
+    log('Items:', order.value.items.length)
+    log('Timeline entries:', order.value.timeline.length)
+    log('Shipping:', order.value.shipping)
+    log('Total duration:', `${duration}ms`)
+    log('========================================')
+
+    log('========================================')
   } catch (err: unknown) {
-    error.value =
-      err instanceof Error
-        ? err.message
-        : 'Unable to load your tracking details.'
+    if (currentRequest !== requestSequence) {
+      log('Ignoring error from stale request.')
+      return
+    }
+
+    const duration = Math.round(performance.now() - startedAt)
+
+    logError('ORDER TRACKING REQUEST FAILED')
+    logError('Duration:', `${duration}ms`)
+
+    if (ApiService.isAxiosError?.(err)) {
+      logError('Axios error details:', {
+        message: err.message,
+        code: err.code,
+        status: err.response?.status,
+        statusText: err.response?.statusText,
+        responseData: err.response?.data,
+        responseHeaders: err.response?.headers,
+        requestUrl: err.config?.url,
+        requestMethod: err.config?.method,
+        baseURL: err.config?.baseURL
+      })
+
+      error.value =
+        err.code === 'ERR_CANCELED'
+          ? 'The tracking request was cancelled.'
+          : err.code === 'ECONNABORTED'
+            ? 'The server took too long to respond. Please try again.'
+            : err.response?.data?.message ||
+              err.response?.data?.error ||
+              err.message ||
+              'Unable to retrieve your order.'
+    } else if (err instanceof Error) {
+      logError('Error name:', err.name)
+      logError('Error message:', err.message)
+
+      error.value =
+        err.name === 'AbortError'
+          ? 'The server took too long to respond. Please try again.'
+          : err.message
+    } else {
+      logError('Unknown error:', err)
+      error.value = 'Unable to retrieve your order.'
+    }
+
+    order.value = null
+
+    logError('========================================')
   } finally {
-    loading.value = false
+    window.clearTimeout(timeout)
+
+    if (currentRequest === requestSequence) {
+      loading.value = false
+      refreshing.value = false
+    }
   }
 }
 
-watch(token, loadOrder)
+// --------------------------------------------------
+// ROUTE WATCHER
+// --------------------------------------------------
 
-onMounted(loadOrder)
+// Immediate watcher replaces onMounted(loadOrder).
+// This also handles changes to the tracking token.
+watch(token, () => loadOrder(), { immediate: true })
 </script>
 
 <template>
   <main class="tracking-page min-h-screen">
-    <!-- Navigation -->
-    <nav class="tracking-nav">
-      <a href="/" class="brand">
-        <span class="brand-mark">A</span>
-        <span class="brand-name">ANNIE PETARS</span>
-      </a>
-
-      <a href="/" class="back-link">
-        Continue shopping
-        <span>↗</span>
-      </a>
-    </nav>
-
+    
     <!-- Loading -->
     <section v-if="loading" class="page-container">
       <div class="loading-card">
@@ -323,9 +385,7 @@ onMounted(loadOrder)
         <p class="eyebrow">ORDER TRACKING</p>
         <h1>We couldn't find your order.</h1>
         <p>{{ error }}</p>
-        <button class="primary-button" @click="loadOrder">
-          Try again
-        </button>
+        <button class="primary-button" @click="loadOrder">Try again</button>
         <a href="/" class="text-link">Return to shop</a>
       </div>
     </section>
@@ -333,59 +393,68 @@ onMounted(loadOrder)
     <!-- Tracking content -->
     <template v-else-if="order">
       <!-- Hero -->
-      <section class="hero-section">
-        <div class="hero-orb hero-orb-one"></div>
-        <div class="hero-orb hero-orb-two"></div>
+    
+<section class="hero-section">
+  <div class="hero-orb hero-orb-one"></div>
+  <div class="hero-orb hero-orb-two"></div>
 
-        <div class="hero-content">
-          <div class="hero-icon" :class="{ delivered: isDelivered, terminal: isTerminal }">
-            <svg v-if="isDelivered" viewBox="0 0 24 24">
-              <path d="m5 12 4 4L19 6" />
-            </svg>
+  <div class="hero-content">
+    <div
+      class="hero-icon"
+      :class="{ delivered: isDelivered, terminal: isTerminal }"
+    >
+      <svg v-if="isDelivered" viewBox="0 0 24 24">
+        <path d="m5 12 4 4L19 6" />
+      </svg>
 
-            <svg v-else-if="isTerminal" viewBox="0 0 24 24">
-              <path d="m7 7 10 10M17 7 7 17" />
-            </svg>
+      <svg v-else-if="isTerminal" viewBox="0 0 24 24">
+        <path d="m7 7 10 10M17 7 7 17" />
+      </svg>
 
-            <svg v-else viewBox="0 0 24 24">
-              <path d="M3 7.5 12 3l9 4.5v9L12 21l-9-4.5z" />
-              <path d="M3.5 7.5 12 12l8.5-4.5M12 12v9M7.5 5.2l9 4.6" />
-            </svg>
-          </div>
+      <svg v-else viewBox="0 0 24 24">
+        <path d="M3 7.5 12 3l9 4.5v9L12 21l-9-4.5z" />
+        <path d="M3.5 7.5 12 12l8.5-4.5M12 12v9M7.5 5.2l9 4.6" />
+      </svg>
+    </div>
 
-          <p class="eyebrow">YOUR ORDER, YOUR MOMENT</p>
+    <div class="hero-copy">
+      <p class="eyebrow">YOUR ORDER, YOUR MOMENT</p>
 
-          <h1>
-            <template v-if="isDelivered">It's arrived!</template>
-            <template v-else-if="isTerminal">Order update</template>
-            <template v-else>It's on its way.</template>
-          </h1>
+      <h1>
+        <template v-if="isDelivered">It's arrived!</template>
+        <template v-else-if="isTerminal">Order update</template>
+        <template v-else>It's on its way.</template>
+      </h1>
 
-          <p class="hero-description">{{ heroMessage }}</p>
+      <p class="hero-description">{{ heroMessage }}</p>
+    </div>
 
-          <div class="order-reference">
-            <span>ORDER REFERENCE</span>
-            <strong>{{ order.order_number }}</strong>
-          </div>
+    <div class="order-reference">
+      <span>ORDER REFERENCE</span>
+      <strong>{{ order.order_number }}</strong>
+    </div>
 
-          <div v-if="order.estimated_delivery_date && !isTerminal && !isDelivered"
-               class="eta-card">
-            <span class="eta-icon">✦</span>
-            <div>
-              <small>ESTIMATED DELIVERY</small>
-              <strong>{{ formattedEta }}</strong>
-            </div>
-          </div>
+    <div
+      v-if="order.estimated_delivery_date && !isTerminal && !isDelivered"
+      class="eta-card"
+    >
+      <span class="eta-icon">✦</span>
+      <div>
+        <small>ESTIMATED DELIVERY</small>
+        <strong>{{ formattedEta }}</strong>
+      </div>
+    </div>
 
-          <div v-else-if="isDelivered" class="eta-card">
-            <span class="eta-icon">♥</span>
-            <div>
-              <small>DELIVERY COMPLETED</small>
-              <strong>{{ formatDate(order.delivered_at) }}</strong>
-            </div>
-          </div>
-        </div>
-      </section>
+    <div v-else-if="isDelivered" class="eta-card">
+      <span class="eta-icon">♥</span>
+      <div>
+        <small>DELIVERY COMPLETED</small>
+        <strong>{{ formatDate(order.delivered_at) }}</strong>
+      </div>
+    </div>
+  </div>
+</section>
+
 
       <!-- Main content -->
       <div class="page-container content-grid">
@@ -426,10 +495,13 @@ onMounted(loadOrder)
                 :style="{ '--entry-index': index }"
               >
                 <div class="timeline-rail">
-                  <div class="timeline-icon" :class="{
-                    'icon-terminal': ['cancelled', 'refunded'].includes(entry.status),
-                    'icon-current': index === order.timeline.length - 1
-                  }">
+                  <div
+                    class="timeline-icon"
+                    :class="{
+                      'icon-terminal': ['cancelled', 'refunded'].includes(entry.status),
+                      'icon-current': index === order.timeline.length - 1
+                    }"
+                  >
                     <svg v-if="timelineIcon(entry.status) === 'check'" viewBox="0 0 24 24">
                       <path d="m5 12 4 4L19 6" />
                     </svg>
@@ -527,7 +599,10 @@ onMounted(loadOrder)
             <div>
               <p class="eyebrow">DELIVERY METHOD</p>
               <h2>Customer pickup</h2>
-              <p>Your order is arranged for pickup. Please follow any collection instructions sent by our team.</p>
+              <p>
+                Your order is arranged for pickup. Please follow any collection instructions sent by
+                our team.
+              </p>
             </div>
           </section>
         </div>
@@ -563,10 +638,13 @@ onMounted(loadOrder)
 
             <div class="order-footer">
               <span>Payment status</span>
-              <span class="payment-status" :class="{
-                'payment-paid': order.payment_status === 'paid',
-                'payment-pending': order.payment_status !== 'paid'
-              }">
+              <span
+                class="payment-status"
+                :class="{
+                  'payment-paid': order.payment_status === 'paid',
+                  'payment-pending': order.payment_status !== 'paid'
+                }"
+              >
                 {{ order.payment_status }}
               </span>
             </div>
@@ -577,7 +655,7 @@ onMounted(loadOrder)
             <p class="eyebrow">WE'RE HERE FOR YOU</p>
             <h2>Need a little help?</h2>
             <p>Questions about your order? Our team would love to help.</p>
-            <a href="mailto:hello@anniepetars.com" class="help-button">
+            <a href="mailto:fashion@anniepetars.com" class="help-button">
               Contact our team
               <span>↗</span>
             </a>
@@ -586,12 +664,7 @@ onMounted(loadOrder)
       </div>
     </template>
 
-    <!-- Footer -->
-    <footer class="tracking-footer">
-      <a href="/" class="footer-brand">ANNIE PETARS</a>
-      <p>Made with love. Worn with confidence.</p>
-      <span>© {{ new Date().getFullYear() }} Annie Petars</span>
-    </footer>
+    
   </main>
 </template>
 
@@ -621,8 +694,8 @@ onMounted(loadOrder)
   display: flex;
   justify-content: space-between;
   align-items: center;
-  background: rgba(255, 247, 241, .94);
-  border-bottom: 1px solid rgba(42, 27, 22, .07);
+  background: rgba(255, 247, 241, 0.94);
+  border-bottom: 1px solid rgba(42, 27, 22, 0.07);
   position: relative;
   z-index: 2;
 }
@@ -647,10 +720,11 @@ onMounted(loadOrder)
   font-size: 21px;
 }
 
-.brand-name, .footer-brand {
+.brand-name,
+.footer-brand {
   font-size: 12px;
   font-weight: 800;
-  letter-spacing: .19em;
+  letter-spacing: 0.19em;
 }
 
 .back-link {
@@ -668,48 +742,44 @@ onMounted(loadOrder)
   font-size: 17px;
 }
 
+
 .hero-section {
   position: relative;
+  isolation: isolate;
   overflow: hidden;
   min-height: 365px;
   padding: 55px 20px 65px;
-  background: linear-gradient(130deg, #ffe6d6 0%, #ffd9c2 55%, #ffc4a3 100%);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: linear-gradient(
+    130deg,
+    #ffe6d6 0%,
+    #ffd9c2 55%,
+    #ffc4a3 100%
+  );
   text-align: center;
 }
 
 .hero-content {
   position: relative;
   z-index: 1;
+  width: 100%;
   max-width: 650px;
-  margin: auto;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 18px;
   animation: rise-in .75s ease both;
-}
-
-.hero-orb {
-  position: absolute;
-  border: 1px solid rgba(139, 73, 48, .12);
-  border-radius: 50%;
-  pointer-events: none;
-}
-
-.hero-orb-one {
-  width: 340px;
-  height: 340px;
-  left: -120px;
-  top: -190px;
-}
-
-.hero-orb-two {
-  width: 450px;
-  height: 450px;
-  right: -150px;
-  bottom: -310px;
 }
 
 .hero-icon {
   width: 64px;
   height: 64px;
-  margin: 0 auto 20px;
+  flex: 0 0 64px;
+  margin: 0;
   border-radius: 22px;
   background: rgba(255, 247, 241, .72);
   display: grid;
@@ -737,16 +807,19 @@ onMounted(loadOrder)
   color: #a94b42;
 }
 
-.eyebrow {
-  color: var(--orange);
-  font-size: 9px;
-  font-weight: 800;
-  letter-spacing: .2em;
-  margin: 0 0 10px;
+.hero-copy {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
 }
 
-.hero-section h1,
-.error-card h1 {
+.hero-copy .eyebrow {
+  margin: 0;
+}
+
+.hero-section h1 {
   font-family: 'Fraunces', Georgia, serif;
   font-size: clamp(36px, 5vw, 54px);
   font-weight: 500;
@@ -756,24 +829,27 @@ onMounted(loadOrder)
 }
 
 .hero-description {
-  margin: 13px auto 23px;
+  max-width: 440px;
+  margin: 0;
   color: #705349;
   font-size: 13px;
   line-height: 1.8;
 }
 
 .order-reference {
-  display: inline-flex;
-  gap: 13px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
   align-items: center;
-  padding: 11px 16px;
+  gap: 10px;
+  padding: 11px 18px;
+  max-width: 100%;
   border: 1px solid rgba(42, 27, 22, .12);
   border-radius: 100px;
-  background: rgba(255, 247, 241, .45);
+  background: rgba(255, 247, 241, .55);
 }
 
-.order-reference span,
-.eta-card small {
+.order-reference span {
   font-size: 8px;
   letter-spacing: .13em;
   font-weight: 800;
@@ -783,6 +859,107 @@ onMounted(loadOrder)
 .order-reference strong {
   font-size: 11px;
   letter-spacing: .05em;
+  overflow-wrap: anywhere;
+}
+
+.eta-card {
+  width: fit-content;
+  max-width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  text-align: left;
+  margin: 0;
+  padding: 12px 20px;
+  border-radius: 14px;
+  background: rgba(255, 247, 241, .75);
+}
+
+.eta-icon {
+  flex: 0 0 auto;
+  font-size: 21px;
+  color: var(--orange);
+}
+
+.eta-card div {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.eta-card small {
+  font-size: 8px;
+  letter-spacing: .13em;
+  font-weight: 800;
+  color: var(--muted);
+}
+
+.eta-card strong {
+  font-size: 12px;
+}
+
+@media (max-width: 760px) {
+  .hero-section {
+    min-height: auto;
+    padding: 45px 20px 50px;
+  }
+
+  .hero-content {
+    gap: 16px;
+  }
+
+  .hero-icon {
+    width: 58px;
+    height: 58px;
+    flex-basis: 58px;
+    border-radius: 19px;
+  }
+
+  .hero-section h1 {
+    font-size: clamp(34px, 9vw, 44px);
+  }
+
+  .hero-description {
+    max-width: 320px;
+    font-size: 12px;
+  }
+}
+
+@media (max-width: 380px) {
+  .order-reference {
+    gap: 7px;
+    padding: 10px 12px;
+    border-radius: 14px;
+  }
+
+  .order-reference span {
+    font-size: 7px;
+  }
+}
+
+
+.order-reference {
+  display: inline-flex;
+  gap: 13px;
+  align-items: center;
+  padding: 11px 16px;
+  border: 1px solid rgba(42, 27, 22, 0.12);
+  border-radius: 100px;
+  background: rgba(255, 247, 241, 0.45);
+}
+
+.order-reference span,
+.eta-card small {
+  font-size: 8px;
+  letter-spacing: 0.13em;
+  font-weight: 800;
+  color: var(--muted);
+}
+
+.order-reference strong {
+  font-size: 11px;
+  letter-spacing: 0.05em;
 }
 
 .eta-card {
@@ -794,7 +971,7 @@ onMounted(loadOrder)
   margin: 17px auto 0;
   padding: 11px 18px;
   border-radius: 14px;
-  background: rgba(255, 247, 241, .75);
+  background: rgba(255, 247, 241, 0.75);
 }
 
 .eta-icon {
@@ -819,14 +996,15 @@ onMounted(loadOrder)
 
 .content-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1.65fr) minmax(280px, .85fr);
+  grid-template-columns: minmax(0, 1.65fr) minmax(280px, 0.85fr);
   gap: 24px;
   padding-top: 42px;
   padding-bottom: 70px;
   align-items: start;
 }
 
-.main-column, .side-column {
+.main-column,
+.side-column {
   display: grid;
   gap: 22px;
   min-width: 0;
@@ -837,8 +1015,8 @@ onMounted(loadOrder)
   border: 1px solid var(--line);
   border-radius: 24px;
   padding: 26px;
-  box-shadow: 0 12px 35px rgba(75, 42, 28, .035);
-  animation: rise-in .7s ease both;
+  box-shadow: 0 12px 35px rgba(75, 42, 28, 0.035);
+  animation: rise-in 0.7s ease both;
 }
 
 .section-heading {
@@ -888,7 +1066,7 @@ onMounted(loadOrder)
   display: flex;
   gap: 17px;
   min-height: 94px;
-  animation: rise-in .55s ease both;
+  animation: rise-in 0.55s ease both;
   animation-delay: calc(var(--entry-index) * 90ms);
 }
 
@@ -911,7 +1089,7 @@ onMounted(loadOrder)
   border: 1px solid #f0e3db;
   position: relative;
   z-index: 1;
-  transition: .25s ease;
+  transition: 0.25s ease;
 }
 
 .timeline-icon svg {
@@ -990,7 +1168,7 @@ onMounted(loadOrder)
   font-size: 8px;
   font-weight: 800;
   text-transform: uppercase;
-  letter-spacing: .06em;
+  letter-spacing: 0.06em;
 }
 
 .empty-timeline {
@@ -1068,7 +1246,7 @@ onMounted(loadOrder)
 }
 
 .tracking-number {
-  letter-spacing: .04em;
+  letter-spacing: 0.04em;
 }
 
 .courier-button,
@@ -1089,7 +1267,10 @@ onMounted(loadOrder)
   font-weight: 800;
   text-decoration: none;
   cursor: pointer;
-  transition: transform .2s ease, background .2s ease, box-shadow .2s ease;
+  transition:
+    transform 0.2s ease,
+    background 0.2s ease,
+    box-shadow 0.2s ease;
 }
 
 .courier-button:hover,
@@ -1098,7 +1279,7 @@ onMounted(loadOrder)
   transform: translateY(-2px);
   background: var(--orange);
   color: white;
-  box-shadow: 0 9px 20px rgba(226, 120, 74, .18);
+  box-shadow: 0 9px 20px rgba(226, 120, 74, 0.18);
 }
 
 .courier-hint {
@@ -1240,7 +1421,7 @@ onMounted(loadOrder)
   position: absolute;
   top: -17px;
   right: 15px;
-  color: rgba(255, 217, 194, .15);
+  color: rgba(255, 217, 194, 0.15);
   font-size: 100px;
 }
 
@@ -1320,7 +1501,7 @@ onMounted(loadOrder)
   border-top-color: var(--orange);
   border-radius: 50%;
   margin: 0 auto 20px;
-  animation: spin .8s linear infinite;
+  animation: spin 0.8s linear infinite;
 }
 
 .error-icon {
@@ -1369,17 +1550,29 @@ onMounted(loadOrder)
 }
 
 @keyframes float {
-  0%, 100% { transform: translateY(0); }
-  50% { transform: translateY(-7px); }
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-7px);
+  }
 }
 
 @keyframes pulse {
-  0%, 100% { box-shadow: 0 0 0 0 rgba(74, 154, 110, .25); }
-  50% { box-shadow: 0 0 0 5px rgba(74, 154, 110, 0); }
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(74, 154, 110, 0.25);
+  }
+  50% {
+    box-shadow: 0 0 0 5px rgba(74, 154, 110, 0);
+  }
 }
 
 @keyframes spin {
-  to { transform: rotate(360deg); }
+  to {
+    transform: rotate(360deg);
+  }
 }
 
 @media (max-width: 760px) {
@@ -1454,10 +1647,10 @@ onMounted(loadOrder)
   *,
   *::before,
   *::after {
-    animation-duration: .01ms !important;
+    animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     scroll-behavior: auto !important;
-    transition-duration: .01ms !important;
+    transition-duration: 0.01ms !important;
   }
 }
 </style>
