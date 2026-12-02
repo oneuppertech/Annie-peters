@@ -66,6 +66,12 @@ const router = createRouter({
 { path: '/cookie-policy', name: 'cookie-policy', component: CookiePolicy },
 { path: '/terms', name: 'terms', component: Terms },
 {
+  path: '/custom-request/:token',
+  name: 'custom-request-status',
+  component: () => import('@/views/CustomRequestStatus.vue'),
+  meta: { public: true }
+},
+{
   path: '/track/:token',
   name: 'track-order',
   component: () => import('@/views/TrackOrder.vue'),
