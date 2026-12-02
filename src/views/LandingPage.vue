@@ -476,8 +476,13 @@ const joinNews = () => {
             ready-to-wear to bridal, Aso Ebi and made-to-measure designs. Wear your story.
           </p>
           <div class="rise mt-10 flex flex-wrap gap-4" style="--d: 1.1s">
-            <a href="#collections" class="btn-peach">Explore the collections</a>
-            <a href="#custom" class="btn-ghost">Request a custom outfit</a>
+            <RouterLink to="/collections" class="btn-peach">
+  Explore the collections
+</RouterLink>
+
+<RouterLink to="/custom" class="btn-ghost">
+  Request a custom outfit
+</RouterLink>
           </div>
         </div>
 
