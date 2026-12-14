@@ -146,16 +146,16 @@ const articles = ref([
   excerpt: 'Vanguard features Asana Kemuwa and the growth of AnniePetars as an African-inspired fashion label expanding across Nigeria, Ghana, the United Kingdom and the United States.'
 },
 
-  {
+    {
     id: 3,
-    url: '',
-    img: bridalImage,
-    source: 'Publication Name',
-    title: 'Another AnniePetars Fashion Story',
-    author: 'Author Name',
-    date: 'Publication Date',
-    category: 'Interview',
-    excerpt: 'A short description of this interview or publication feature goes here.'
+    url: 'https://www.vanguardngr.com/2026/12/anniepetars-creative-director-invited-to-2027-us-fashion-showcase/',
+    img: 'https://cdn.vanguardngr.com/wp-content/uploads/2026/12/George.png',
+    source: 'Vanguard News',
+    title: 'AnniePetars creative director invited to 2027 US fashion showcase',
+    author: 'Vanguard News',
+    date: '13 December 2026',
+    category: 'International Fashion',
+    excerpt: 'Asana Kemuwa has been invited to present AnniePetars at the 2027 Black History Month Showcase in Brooklyn Park, Minnesota.'
   }
 ])
 
